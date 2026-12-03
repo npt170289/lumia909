@@ -1,13 +1,65 @@
+// A2U Batch — Lumia 909 (pay THẬT trên blockchain)
+// ============================================================================
+// LUỒNG CHUẨN theo Pi SDK Integration Guide (giống Garden Test đã chạy 5/5
+// on-chain 2026-11-24 và Lumina 909 api/a2u.js):
+//   1. POST /v2/payments -> { identifier, recipient }
+//   2. Load ví app (mỗi lần, lấy sequence mới) + base fee + timebounds
+//   3. Build Stellar tx: Payment native 1 Pi -> recipient, memo = payment identifier
+//   4. Ký bằng PI_WALLET_SEED, submit lên Horizon Testnet
+//   5. POST /v2/payments/{id}/complete { txid }
+//   -> KHÔNG dùng /approve (A2U không cần), KHÔNG dùng txid giả.
+//   -> 1 UID / 1 lần gọi (sequence ví app + Vercel Hobby timeout 10s);
+//      trang a2u.html gọi lần lượt 5 UID. Không có uid trong body -> pay cả 5.
+// ----------------------------------------------------------------------------
+// A2U LÀ TEST: pay Test-Pi TỪ VÍ APP TEST (ví test trong mục App Wallets
+// của Portal, app Lumia 909) nên Horizon + passphrase vẫn là Pi Testnet.
+// KHÓA ADMIN: chỉ admin mới được pay. Verify accessToken qua Pi /v2/me,
+// UID phải == ADMIN_UID. Không có token -> 401; token không hợp lệ -> 401;
+// UID không phải admin -> 403. Khóa admin đặt TRƯỚC khi kiểm tra PI_API_KEY
+// (giữ nguyên khóa đã live từ 2026-11-25).
+// PI_API_KEY / PI_WALLET_SEED / ADMIN_UID lấy từ Environment Variables
+// trên Vercel — KHÔNG hardcode key/seed trong file này.
+// ============================================================================
+// LỊCH SỬ: bản cũ của file này (Meta AI viết) chỉ gọi Pi API tạo payment
+// rồi báo success, KHÔNG có code Stellar nên không thể chuyển Test-Pi
+// on-chain — mọi "success" nó báo đều là giả. Bản này thay toàn bộ phần
+// pay bằng luồng thật; giữ nguyên khóa admin + danh sách 5 UID.
+
+import StellarSdk from '@stellar/stellar-sdk';
+
+// Danh sách 5 UID app Lumia 909 (lấy qua uid.html 2026-11-25).
+// Username chỉ là nhãn hiển thị — Pi API chỉ cần UID đúng.
+// UID đầu tiên (thuongsheva) cũng là ADMIN_UID.
+// LƯU Ý: cả 5 người phải đăng nhập 1 lần ở trang a2u.html / cap-quyen-vi.html
+// (cấp quyền wallet_address) thì Pi API mới cho phép tạo payment tới ví
+// của họ (thiếu quyền này sẽ lỗi missing_scope).
+const TARGET_UIDS = [
+  { username: "thuongsheva", uid: "17bd5195-d292-453f-9257-e3c9d812a7a0" },
+  { username: "user-4a0e132a", uid: "4a0e132a-2689-484b-8d4b-04e6391a89d9" },
+  { username: "user-7dc50a3e", uid: "7dc50a3e-e66d-4e06-8077-d2b5306889b1" },
+  { username: "user-0c5bbb4d", uid: "0c5bbb4d-5306-48b4-b227-383d95399a53" },
+  { username: "user-f963dc03", uid: "f963dc03-f6f5-41ba-a3f4-54f5a8569b5c" }
+];
+
+const PI_API_BASE = 'https://api.minepi.com'; // Platform API — CHUNG cho Testnet + Mainnet
+const HORIZON_URL = 'https://api.testnet.minepi.com'; // Stellar Testnet (Horizon) — A2U là Test-Pi
+const NETWORK_PASSPHRASE = 'Pi Testnet';
+// Địa chỉ ví app test (xem trong Portal > App Wallets, app Lumia 909).
+// Đặt PI_APP_WALLET trong Vercel env khi đã biết địa chỉ —
+// nếu chưa đặt thì bỏ qua bước đối chiếu này.
+const EXPECTED_WALLET = process.env.PI_APP_WALLET || null;
+const AMOUNT = '1'; // 1 Test-Pi / user, CỐ ĐỊNH (không lấy từ body để tránh rút sạch ví)
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
     return res.status(405).json({ success: false, error: "Method Not Allowed" });
   }
 
-  // --- KHOA ADMIN (2026-11-24) ---
+  // --- KHOA ADMIN (2026-11-24, giữ nguyên bản đã live) ---
   // Chi admin moi duoc pay A2U. Verify accessToken qua Pi /v2/me, UID phai == ADMIN_UID.
   // Khong co token -> 401; token khong hop le -> 401; UID khong phai admin -> 403.
-  // Admin UID: thuongsheva trong app Lumia (lay qua uid.html 2026-11-25; trung UID dau tien trong DEFAULT_5UIDS).
+  // Admin UID: thuongsheva trong app Lumia (lay qua uid.html 2026-11-25; trung UID dau tien trong TARGET_UIDS).
   const ADMIN_UID = process.env.ADMIN_UID || '17bd5195-d292-453f-9257-e3c9d812a7a0';
   const _accessToken = (req.body || {}).accessToken;
   if (!_accessToken) {
@@ -26,134 +78,178 @@ export default async function handler(req, res) {
     return res.status(401).json({ success: false, error: 'accessToken khong hop le.' });
   }
 
-  const PI_API_KEY = process.env.PI_API_KEY;
-  if (!PI_API_KEY) {
-    return res.status(500).json({ success: false, error: "Missing PI_API_KEY" });
-  }
+  try {
+    const apiKey = process.env.PI_API_KEY;
+    const seed = process.env.PI_WALLET_SEED;
+    if (!apiKey) throw new Error('Thieu PI_API_KEY trong Environment Variables tren Vercel!');
+    if (!seed) throw new Error('Thieu PI_WALLET_SEED trong Environment Variables tren Vercel!');
 
-  const body = req.body || {};
-  let targetList = [];
-  if (Array.isArray(body.uids) && body.uids.length > 0) {
-    targetList = body.uids.map(u => typeof u === 'string' ? u.trim() : '').filter(Boolean);
-  } else if (typeof body.uid === 'string' && body.uid.trim()) {
-    targetList = [body.uid.trim()];
-  }
+    const keypair = StellarSdk.Keypair.fromSecret(seed);
+    const appWallet = keypair.publicKey();
+    if (EXPECTED_WALLET && appWallet !== EXPECTED_WALLET) {
+      throw new Error(`PI_WALLET_SEED khong khop vi app Test (${EXPECTED_WALLET}). Dung lai de tranh pay nham vi!`);
+    }
 
-  const DEFAULT_5UIDS = [
-    "17bd5195-d292-453f-9257-e3c9d812a7a0",
-    "4a0e132a-2689-484b-8d4b-04e6391a89d9",
-    "7dc50a3e-e66d-4e06-8077-d2b5306889b1",
-    "0c5bbb4d-5306-48b4-b227-383d95399a53",
-    "f963dc03-f6f5-41ba-a3f4-54f5a8569b5c"
-  ];
-  if (targetList.length === 0) targetList = DEFAULT_5UIDS;
-  const amount = Number(body.amount) || 1;
+    const server = new StellarSdk.Horizon.Server(HORIZON_URL);
 
-  async function piFetch(path, method = "GET", payload) {
-    const r = await fetch(`https://api.minepi.com${path}`, {
-      method,
-      headers: {
-        Authorization: `Key ${PI_API_KEY}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: payload ? JSON.stringify(payload) : undefined,
+    // Chon danh sach pay: body.uid hop le -> 1 user; khong co uid -> ca 5
+    const body = parseBody(req.body);
+    let targets = TARGET_UIDS;
+    if (body.uid) {
+      const one = TARGET_UIDS.find(u => u.uid === body.uid);
+      if (!one) {
+        return res.status(400).json({ success: false, error: 'UID khong nam trong danh sach 5 UID A2U.' });
+      }
+      targets = [one];
+    }
+
+    // Kiem tra so du vi app truoc khi pay (can tong + phi du phong)
+    const appAccount = await server.loadAccount(appWallet);
+    const nativeBal = appAccount.balances.find(b => b.asset_type === 'native');
+    const balance = parseFloat(nativeBal ? nativeBal.balance : '0');
+    const need = targets.length * parseFloat(AMOUNT) + 0.01;
+    if (balance < need) {
+      return res.status(402).json({
+        success: false,
+        error: `Vi app chi con ${balance} Test-Pi, can toi thieu ${need} Test-Pi de pay ${targets.length} UID. Nap Test-Pi vao ${appWallet} roi chay lai.`,
+        balance
+      });
+    }
+
+    // Fee + timebounds (lay 1 lan cho ca batch)
+    let fee = StellarSdk.BASE_FEE;
+    try { fee = await server.fetchBaseFee(); } catch (_) { /* giu BASE_FEE */ }
+    let timebounds = { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 180 };
+    try { timebounds = await server.fetchTimebounds(180); } catch (_) { /* giu mac dinh */ }
+
+    const results = [];
+    for (let i = 0; i < targets.length; i++) {
+      const user = targets[i];
+      try {
+        const r = await payOne(user, { apiKey, keypair, appWallet, server, fee, timebounds });
+        results.push({
+          index: i + 1, username: user.username, uid: user.uid,
+          ok: true, paymentId: r.paymentId, txid: r.txid, to: r.to
+        });
+      } catch (payErr) {
+        console.error(`Loi A2U cho UID ${user.uid}:`, payErr.message);
+        results.push({
+          index: i + 1, username: user.username, uid: user.uid,
+          ok: false, error: payErr.message
+        });
+      }
+      if (i < targets.length - 1) await new Promise(r => setTimeout(r, 1500));
+    }
+
+    const okCount = results.filter(r => r.ok).length;
+    const allOk = okCount === results.length;
+    return res.status(200).json({
+      success: allOk,
+      message: allOk
+        ? `Da pay that ${results.length} UID tren blockchain.`
+        : `Hoan tat ${okCount}/${results.length} UID — xem chi tiet trong data (co UID that bai).`,
+      data: results
     });
-    const text = await r.text();
-    let data;
-    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text.slice(0,3000)}; }
-    return { ok: r.ok, status: r.status, data };
+  } catch (e) {
+    console.error('Fatal A2U Error:', e);
+    return res.status(500).json({ success: false, error: e.message });
   }
+}
 
-  async function cancelOngoingIfFound(piErrorData) {
-    try {
-      // Pi trả về kiểu: { error: "ongoing_payment_found", ... } hoặc trong details
-      let paymentId = null;
-      if (piErrorData && piErrorData.payment && piErrorData.payment.identifier) paymentId = piErrorData.payment.identifier;
-      if (!paymentId && piErrorData && piErrorData.identifier) paymentId = piErrorData.identifier;
-      if (!paymentId && piErrorData && piErrorData.ongoing_payment && piErrorData.ongoing_payment.identifier) paymentId = piErrorData.ongoing_payment.identifier;
-      
-      // Nếu không moi được id từ error, thì gọi list incomplete
-      if (!paymentId) {
-        const inc = await piFetch("/v2/payments/incomplete", "GET");
-        const list = inc.data?.incomplete_payments || inc.data || [];
-        if (Array.isArray(list) && list.length > 0) {
-          paymentId = list[0].identifier;
-        }
-      }
-
-      if (paymentId) {
-        // Thử complete trước, fail thì cancel - đây là chuẩn Pi
-        let result = await piFetch(`/v2/payments/${paymentId}/complete`, "POST", { txid: "a2u_retry_complete" });
-        if (!result.ok) {
-          result = await piFetch(`/v2/payments/${paymentId}/cancel`, "POST");
-        }
-        return { cancelled: result.ok, paymentId, result: result.data };
-      }
-    } catch (e) {}
-    return { cancelled: false };
+// Parse body an toàn (Vercel thường parse sẵn JSON; chuỗi thì parse tay)
+function parseBody(body) {
+  if (!body) return {};
+  if (typeof body === 'object') return body;
+  if (typeof body === 'string') {
+    try { return JSON.parse(body); } catch (_) { return {}; }
   }
+  return {};
+}
 
-  const results = [];
+// Pay thật 1 user: create -> Stellar tx (ký + submit) -> complete
+// Nếu Pi API báo có payment đang dở (ongoing_payment_found) thì hủy payment dở
+// đó (thường là test cũ bị kẹt) rồi thử tạo lại 1 lần.
+async function payOne(user, ctx, retried) {
+  const { apiKey, keypair, appWallet, server, fee, timebounds } = ctx;
 
-  for (let i = 0; i < targetList.length; i++) {
-    const uid = targetList[i];
-    let attempt = 0;
-    let finalResult = null;
-
-    while (attempt < 3) {
-      attempt++;
-      const piPayload = {
-        payment: {
-          amount,
-          memo: `Lumia 909 Sandbox Test to @${uid.substring(0,6)} - ${i+1}/${targetList.length}`,
-          metadata: { target_uid: uid, batch_index: i, attempt },
-          uid,
-        },
-      };
-
-      const piResponse = await piFetch("/v2/payments", "POST", piPayload);
-
-      if (piResponse.ok) {
-        finalResult = { uid, success: true, pi_response: piResponse.data, attempts: attempt };
-        break;
-      } else {
-        const errStr = JSON.stringify(piResponse.data).toLowerCase();
-        if (errStr.includes("ongoing_payment_found") || errStr.includes("ongoing payment")) {
-          // Gặp kẹt -> cancel rồi retry ngay
-          const cancelRes = await cancelOngoingIfFound(piResponse.data);
-          if (cancelRes.cancelled) {
-            finalResult = { uid, success: false, retrying: true, cancelled_old: cancelRes.paymentId };
-            continue; // retry lại vòng while
-          } else {
-            finalResult = { uid, success: false, error: "ongoing_payment_found but cannot cancel", details: piResponse.data, status: piResponse.status };
-            break;
-          }
-        } else {
-          finalResult = { uid, success: false, error: "Pi API rejected", details: piResponse.data, status: piResponse.status, attempts: attempt };
-          break;
-        }
+  // 1. Tạo payment trên Pi API (body PHẢI bọc trong { payment: ... } theo pi-backend SDK chính thức)
+  const createRes = await fetch(`${PI_API_BASE}/v2/payments`, {
+    method: 'POST',
+    headers: { Authorization: `Key ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      payment: {
+        uid: user.uid,
+        amount: parseFloat(AMOUNT),
+        memo: `Lumia 909 A2U Reward for ${user.username}`,
+        metadata: { type: 'batch_a2u_lumia' }
       }
-    }
-
-    if (finalResult.retrying) {
-      // Nếu vẫn retrying sau 3 lần thì thử lần cuối sau khi đã cancel
-      const lastPayload = {
-        payment: { amount, memo: `Lumia 909 Retry ${uid}`, metadata: { target_uid: uid }, uid }
-      };
-      const lastResp = await piFetch("/v2/payments", "POST", lastPayload);
-      finalResult = lastResp.ok ? { uid, success: true, pi_response: lastResp.data } : { uid, success: false, error: "Failed after cancel", details: lastResp.data };
-    }
-
-    results.push(finalResult);
-    if (i < targetList.length - 1) await new Promise(r => setTimeout(r, 800));
-  }
-
-  const allOk = results.every(r => r.success);
-  return res.status(allOk ? 200 : 207).json({
-    success: allOk,
-    total: results.length,
-    results,
-    note: "Fixed ongoing_payment_found by auto cancel + retry"
+    })
   });
+  const createData = await createRes.json().catch(() => ({}));
+  if (!createRes.ok) {
+    const blocking = createData.payment;
+    if (createData.error === 'ongoing_payment_found' && blocking && blocking.identifier && !retried) {
+      console.log(`Phat hien payment do ${blocking.identifier} (tu ${blocking.created_at}, ${blocking.amount} Pi), dang huy de tao moi...`);
+      const cancelRes = await fetch(`${PI_API_BASE}/v2/payments/${blocking.identifier}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: `Key ${apiKey}`, 'Content-Type': 'application/json' }
+      });
+      const cancelData = await cancelRes.json().catch(() => ({}));
+      if (cancelRes.ok) {
+        console.log(`Da huy payment do ${blocking.identifier}, thu tao lai...`);
+        return payOne(user, ctx, true);
+      }
+      throw new Error(`Co payment do ${blocking.identifier} chan tao moi; huy that bai: ${cancelData.message || cancelData.error || JSON.stringify(cancelData)}`);
+    }
+    throw new Error(`Tao payment that bai (HTTP ${createRes.status}): ${createData.message || createData.error || JSON.stringify(createData)}`);
+  }
+  const paymentId = createData.identifier || createData.id;
+  const recipient = createData.recipient || createData.to_address;
+  if (!paymentId) throw new Error('Pi API khong tra payment identifier.');
+  if (!recipient) throw new Error('Pi API khong tra dia chi vi nguoi nhan (recipient).');
+  if (Buffer.byteLength(paymentId, 'utf8') > 28) {
+    throw new Error(`Payment identifier dai ${paymentId.length} ky tu (>28 byte, khong lam memo Stellar duoc).`);
+  }
+
+  // 2. Load lại account (sequence mới) + build Stellar tx (memo = paymentId)
+  const account = await server.loadAccount(appWallet);
+  const tx = new StellarSdk.TransactionBuilder(account, {
+    fee: String(fee),
+    networkPassphrase: NETWORK_PASSPHRASE,
+    timebounds
+  })
+    .addOperation(StellarSdk.Operation.payment({
+      destination: recipient,
+      asset: StellarSdk.Asset.native(),
+      amount: AMOUNT
+    }))
+    .addMemo(StellarSdk.Memo.text(paymentId))
+    .build();
+
+  // 3. Ký bằng seed ví app + submit lên blockchain
+  tx.sign(keypair);
+  let submitRes;
+  try {
+    submitRes = await server.submitTransaction(tx);
+  } catch (e) {
+    const detail = e.response && e.response.data
+      ? JSON.stringify(e.response.data.extras || e.response.data)
+      : e.message;
+    throw new Error(`Submit len blockchain that bai: ${detail}`);
+  }
+  const txid = submitRes.id || submitRes.hash;
+  if (!txid) throw new Error('Blockchain khong tra txid sau khi submit.');
+
+  // 4. Complete trên Pi API với txid THẬT
+  const completeRes = await fetch(`${PI_API_BASE}/v2/payments/${paymentId}/complete`, {
+    method: 'POST',
+    headers: { Authorization: `Key ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ txid })
+  });
+  const completeData = await completeRes.json().catch(() => ({}));
+  if (!completeRes.ok) {
+    throw new Error(`Complete that bai (HTTP ${completeRes.status}): ${completeData.message || JSON.stringify(completeData)} (txid: ${txid})`);
+  }
+
+  return { paymentId, txid, to: recipient };
 }
